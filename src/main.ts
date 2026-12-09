@@ -67,6 +67,20 @@ let pointLight: THREE.PointLight;
 let dirLight: THREE.DirectionalLight;
 let ambientLight: THREE.AmbientLight;
 
+// --- MilkDrop-style plasma pipeline (visualizer style 3) ---
+let standardMaterial: THREE.MeshPhysicalMaterial;
+let milkMaterial: THREE.ShaderMaterial;
+let plasmaTargetA: THREE.WebGLRenderTarget;
+let plasmaTargetB: THREE.WebGLRenderTarget;
+let plasmaScene: THREE.Scene;
+let plasmaCamera: THREE.OrthographicCamera;
+let plasmaUniforms: Record<string, THREE.IUniform>;
+let currentArtTexture: THREE.Texture | null = null;
+let fallbackArtTexture: THREE.DataTexture;
+const PLASMA_SIZE = 384;
+
+const VISUALIZER_STYLE_NAMES = ['PULSE ORB', 'STARBURST', 'TECH CRYSTAL', 'MILKDROP'];
+
 const sphereDetail = 4;
 let originalVertices: Float32Array;
 
@@ -117,6 +131,11 @@ function initThree() {
   // Objects Setup
   createVisualizerObjects();
 
+  // MilkDrop-style plasma pipeline (must follow createVisualizerObjects so
+  // standardMaterial exists)
+  createPlasmaPipeline();
+  createMilkMaterial();
+
   // Resize Handler
   window.addEventListener('resize', onWindowResize);
 
@@ -141,6 +160,7 @@ function createVisualizerObjects() {
     flatShading: true
   });
 
+  standardMaterial = sphereMat;
   mainSphere = new THREE.Mesh(sphereGeo, sphereMat);
   scene.add(mainSphere);
 
@@ -191,6 +211,271 @@ function createVisualizerObjects() {
 
   particles = new THREE.Points(pGeo, pMat);
   scene.add(particles);
+}
+
+// ============================================================================
+// MilkDrop-style plasma visualization (visualizer style 3)
+//
+// Architecture: a ping-pong feedback buffer holds the "warp + comp" pass — each
+// frame the previous frame is sampled with a swirl/zoom/noise-displaced UV and
+// decayed, which is the core of MilkDrop's look. The resulting texture is then
+// mapped onto the sphere using matcap-style spherical sampling (reflection-vector
+// projection rather than equirectangular UVs) so there is no pole pinching.
+//
+// Everything stays in the existing Three.js WebGL context — no second context,
+// no canvas readback, no extra dependencies.
+// ============================================================================
+
+function createFallbackArtTexture(): THREE.DataTexture {
+  const tex = new THREE.DataTexture(new Uint8Array([26, 26, 34, 255]), 1, 1, THREE.RGBAFormat);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// Applies an album-art texture to whichever material is currently active.
+function applyArtTexture(texture: THREE.Texture) {
+  currentArtTexture = texture;
+  if (standardMaterial) {
+    standardMaterial.map = texture;
+    standardMaterial.color.setHex(0xdddddd);
+    standardMaterial.needsUpdate = true;
+  }
+  if (milkMaterial) {
+    milkMaterial.uniforms.uArt.value = texture;
+  }
+}
+
+function createPlasmaPipeline() {
+  fallbackArtTexture = createFallbackArtTexture();
+
+  const rtOptions: THREE.RenderTargetOptions = {
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
+    wrapS: THREE.ClampToEdgeWrapping,
+    wrapT: THREE.ClampToEdgeWrapping,
+    depthBuffer: false,
+    stencilBuffer: false,
+    generateMipmaps: false,
+  };
+
+  plasmaTargetA = new THREE.WebGLRenderTarget(PLASMA_SIZE, PLASMA_SIZE, rtOptions);
+  plasmaTargetB = new THREE.WebGLRenderTarget(PLASMA_SIZE, PLASMA_SIZE, rtOptions);
+
+  plasmaUniforms = {
+    uPrev: { value: plasmaTargetA.texture },
+    uTime: { value: 0 },
+    uBass: { value: 0 },
+    uMids: { value: 0 },
+    uHighs: { value: 0 },
+  };
+
+  const quadMaterial = new THREE.ShaderMaterial({
+    uniforms: plasmaUniforms,
+    depthTest: false,
+    depthWrite: false,
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = vec4(position.xy, 0.0, 1.0);
+      }
+    `,
+    fragmentShader: `
+      precision highp float;
+      varying vec2 vUv;
+      uniform sampler2D uPrev;
+      uniform float uTime;
+      uniform float uBass;
+      uniform float uMids;
+      uniform float uHighs;
+
+      float hash(vec2 p) {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+      }
+
+      float noise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+          mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+          u.y
+        );
+      }
+
+      float fbm(vec2 p) {
+        float v = 0.0;
+        float a = 0.5;
+        for (int i = 0; i < 4; i++) {
+          v += a * noise(p);
+          p = p * 2.03 + 11.3;
+          a *= 0.5;
+        }
+        return v;
+      }
+
+      void main() {
+        vec2 uv = vUv;
+        vec2 c = uv - 0.5;
+
+        // --- warp: swirl + zoom + fbm dislocation (MilkDrop warp pass)
+        float ang = 0.10 + uMids * 0.52 + sin(uTime * 0.21) * 0.06;
+        float s = sin(ang);
+        float co = cos(ang);
+        vec2 w = vec2(c.x * co - c.y * s, c.x * s + c.y * co);
+        w *= 1.0 - 0.010 - uBass * 0.045;
+
+        vec2 np = uv * 3.0 + vec2(uTime * 0.035, uTime * 0.027);
+        float n1 = fbm(np);
+        float n2 = fbm(np * 1.9 + 7.3);
+        w += (vec2(n1, n2) - 0.5) * (0.024 + uHighs * 0.055);
+
+        vec2 suv = clamp(w + 0.5, 0.002, 0.998);
+        vec3 prev = texture2D(uPrev, suv).rgb * 0.962;
+
+        // --- comp: inject fresh energy as glowing veins
+        float veins = fbm(uv * 6.0 + vec2(uTime * 0.09, -uTime * 0.07));
+        veins = pow(clamp(veins, 0.0, 1.0), 2.6);
+
+        float hue = fract(uTime * 0.025 + veins * 0.55 + uHighs * 0.35);
+        vec3 pal = 0.5 + 0.5 * cos(6.283185 * (hue + vec3(0.0, 0.33, 0.67)));
+
+        vec3 col = prev + pal * veins * (0.55 + uBass * 1.15);
+        gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+      }
+    `,
+  });
+
+  const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), quadMaterial);
+  quad.frustumCulled = false;
+  plasmaScene = new THREE.Scene();
+  plasmaScene.add(quad);
+  plasmaCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+}
+
+function createMilkMaterial() {
+  milkMaterial = new THREE.ShaderMaterial({
+    uniforms: {
+      uPlasma: { value: plasmaTargetA.texture },
+      uArt: { value: fallbackArtTexture },
+      uTime: { value: 0 },
+      uBass: { value: 0 },
+      uMids: { value: 0 },
+      uHighs: { value: 0 },
+    },
+    vertexShader: `
+      uniform float uTime;
+      uniform float uBass;
+      uniform float uMids;
+      varying vec3 vN;
+      varying vec2 vUv;
+      varying vec3 vView;
+
+      void main() {
+        vUv = uv;
+
+        // Smooth spherical normal — the mesh is flat-shaded (per-face normals),
+        // so derive the normal from position to keep the plasma continuous
+        // across facets instead of flat-colouring each one.
+        vec3 n = normalize(position);
+        vN = n;
+
+        float wave = sin(position.x * 1.5 + uTime) * cos(position.y * 1.5 + uTime * 0.8) * 0.12;
+        float disp = 1.0 + wave + uBass * 0.45 + uMids * 0.18;
+
+        vec4 mv = modelViewMatrix * vec4(position * disp, 1.0);
+        vView = -mv.xyz;
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: `
+      precision highp float;
+      uniform sampler2D uPlasma;
+      uniform sampler2D uArt;
+      uniform float uBass;
+      varying vec3 vN;
+      varying vec2 vUv;
+      varying vec3 vView;
+
+      void main() {
+        vec3 n = normalize(vN);
+
+        // Matcap-style spherical projection: no pole pinching, and the pattern
+        // stays locked to the object so it appears painted on the surface.
+        vec2 muv = n.xy * 0.5 + 0.5;
+        vec3 plasma = texture2D(uPlasma, muv).rgb;
+
+        float fres = pow(1.0 - abs(dot(normalize(vView), n)), 2.2);
+
+        vec3 art = texture2D(uArt, vUv).rgb;
+
+        vec3 col = mix(art * 0.30, plasma, 0.88);
+        col += plasma * fres * 1.35;
+        col += plasma * uBass * 0.30;
+
+        gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+      }
+    `,
+  });
+}
+
+// Advances the feedback buffer one step and hands the result to the sphere.
+function renderPlasmaPass(bassNorm: number, midsNorm: number, highsNorm: number, t: number) {
+  plasmaUniforms.uTime.value = t;
+  plasmaUniforms.uBass.value = bassNorm;
+  plasmaUniforms.uMids.value = midsNorm;
+  plasmaUniforms.uHighs.value = highsNorm;
+  plasmaUniforms.uPrev.value = plasmaTargetA.texture;
+
+  renderer.setRenderTarget(plasmaTargetB);
+  renderer.render(plasmaScene, plasmaCamera);
+  renderer.setRenderTarget(null);
+
+  // Ping-pong swap: A now holds the frame we just rendered
+  const swap = plasmaTargetA;
+  plasmaTargetA = plasmaTargetB;
+  plasmaTargetB = swap;
+
+  milkMaterial.uniforms.uPlasma.value = plasmaTargetA.texture;
+  milkMaterial.uniforms.uTime.value = t;
+  milkMaterial.uniforms.uBass.value = bassNorm;
+  milkMaterial.uniforms.uMids.value = midsNorm;
+  milkMaterial.uniforms.uHighs.value = highsNorm;
+}
+
+function setVisualizerStyle(style: number) {
+  visualizerStyle = style;
+
+  const styleBtn = document.getElementById('style-btn');
+  if (styleBtn) styleBtn.textContent = VISUALIZER_STYLE_NAMES[style] || 'STYLE';
+
+  if (!mainSphere) return;
+
+  if (style === 3) {
+    // Style 3 displaces in the vertex shader, so restore the CPU-deformed
+    // geometry first or the two displacements would stack.
+    if (originalVertices) {
+      const posAttr = (mainSphere.geometry as THREE.BufferGeometry).attributes.position;
+      for (let i = 0; i < posAttr.count; i++) {
+        posAttr.setXYZ(i, originalVertices[i * 3], originalVertices[i * 3 + 1], originalVertices[i * 3 + 2]);
+      }
+      posAttr.needsUpdate = true;
+    }
+    mainSphere.material = milkMaterial;
+
+    // Seed the feedback buffer so it doesn't fade in from black
+    for (let i = 0; i < 8; i++) {
+      renderPlasmaPass(0.25, 0.25, 0.25, i * 0.6);
+    }
+  } else {
+    if (standardMaterial) {
+      standardMaterial.map = currentArtTexture;
+      standardMaterial.color.setHex(currentArtTexture ? 0xdddddd : 0x221144);
+      standardMaterial.needsUpdate = true;
+      mainSphere.material = standardMaterial;
+    }
+  }
 }
 
 // Window Resize
@@ -501,10 +786,7 @@ async function fetchNowPlaying() {
             texture.wrapS = THREE.RepeatWrapping;
             texture.wrapT = THREE.RepeatWrapping;
             currentTexture = texture;
-            const material = mainSphere.material as THREE.MeshPhysicalMaterial;
-            material.map = texture;
-            material.color.setHex(0xdddddd);
-            material.needsUpdate = true;
+            applyArtTexture(texture);
           });
         }
       };
@@ -524,11 +806,8 @@ async function fetchNowPlaying() {
             texture.wrapS = THREE.RepeatWrapping;
             texture.wrapT = THREE.RepeatWrapping;
             currentTexture = texture;
-            
-            const material = mainSphere.material as THREE.MeshPhysicalMaterial;
-            material.map = texture;
-            material.color.setHex(0xdddddd); // Use bright base color so artwork colors display cleanly
-            material.needsUpdate = true;
+            // Bright base color so artwork colors display cleanly
+            applyArtTexture(texture);
           }, undefined, (err) => {
             console.warn('Failed to load dynamic album art texture onto sphere:', err);
             if (useFauxFallbackOnFail) {
@@ -689,6 +968,8 @@ function animate() {
     const midsNorm = mids / 255;
     const highsNorm = highs / 255;
 
+    // Style 3 displaces on the GPU in the vertex shader, so skip the CPU path
+    if (visualizerStyle !== 3) {
     for (let i = 0; i < count; i++) {
       const vx = originalVertices[i * 3];
       const vy = originalVertices[i * 3 + 1];
@@ -716,6 +997,7 @@ function animate() {
       posAttr.setXYZ(i, vx * displacement, vy * displacement, vz * displacement);
     }
     posAttr.needsUpdate = true;
+    }
 
     // Pulse core
     const coreScale = 1.0 + (bass / 255) * 0.5;
@@ -725,6 +1007,11 @@ function animate() {
     // Rotate core reverse (10x slower)
     innerCore.rotation.y -= 0.0005;
     innerCore.rotation.z += 0.0002;
+  }
+
+  // MilkDrop-style plasma feedback pass (visualizer style 3)
+  if (visualizerStyle === 3 && plasmaScene) {
+    renderPlasmaPass(bass / 255, mids / 255, highs / 255, slowTime);
   }
 
   // Animate Space Particles
@@ -767,6 +1054,15 @@ function animate() {
 
 // UI Controls Hookup
 function setupUI() {
+  // Visualizer style cycle
+  const styleBtn = document.getElementById('style-btn');
+  if (styleBtn) {
+    styleBtn.textContent = VISUALIZER_STYLE_NAMES[visualizerStyle] || 'STYLE';
+    styleBtn.addEventListener('click', () => {
+      setVisualizerStyle((visualizerStyle + 1) % VISUALIZER_STYLE_NAMES.length);
+    });
+  }
+
   // Start / Big button click
   bigPlayBtn.addEventListener('click', () => {
     togglePlayback();
