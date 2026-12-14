@@ -25,7 +25,7 @@ let dataArray = new Uint8Array(0);
 let isPlaying = false;
 let isMuted = false;
 let previousVolume = 0.8;
-let visualizerStyle = 0; // 0: Pulse Orb, 1: Tunnel of Lights, 2: Wireframe Wave
+let visualizerStyle = 3; // Locked to MilkDrop plasma
 let hasInitializedAudio = false;
 let lastPlaylistId: number | null = null;
 let currentShowName = "";
@@ -79,7 +79,8 @@ let currentArtTexture: THREE.Texture | null = null;
 let fallbackArtTexture: THREE.DataTexture;
 const PLASMA_SIZE = 384;
 
-const VISUALIZER_STYLE_NAMES = ['PULSE ORB', 'STARBURST', 'TECH CRYSTAL', 'MILKDROP'];
+// One full revolution of the shared colour spectrum every 3 days.
+const COLOR_CYCLE_SECONDS = 3 * 24 * 60 * 60; // 259200
 
 const sphereDetail = 4;
 let originalVertices: Float32Array;
@@ -135,6 +136,7 @@ function initThree() {
   // standardMaterial exists)
   createPlasmaPipeline();
   createMilkMaterial();
+  setVisualizerStyle(3);
 
   // Resize Handler
   window.addEventListener('resize', onWindowResize);
@@ -267,6 +269,7 @@ function createPlasmaPipeline() {
     uBass: { value: 0 },
     uMids: { value: 0 },
     uHighs: { value: 0 },
+    uColorPhase: { value: 0 },
   };
 
   const quadMaterial = new THREE.ShaderMaterial({
@@ -288,6 +291,7 @@ function createPlasmaPipeline() {
       uniform float uBass;
       uniform float uMids;
       uniform float uHighs;
+      uniform float uColorPhase;
 
       float hash(vec2 p) {
         return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
@@ -315,6 +319,13 @@ function createPlasmaPipeline() {
         return v;
       }
 
+      // HSV -> RGB, used to stay on the same hue arc as the WCBN-FM wordmark
+      vec3 hsv2rgb(vec3 c) {
+        vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+        vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+        return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+      }
+
       void main() {
         vec2 uv = vUv;
         vec2 c = uv - 0.5;
@@ -335,11 +346,18 @@ function createPlasmaPipeline() {
         vec3 prev = texture2D(uPrev, suv).rgb * 0.962;
 
         // --- comp: inject fresh energy as glowing veins
-        float veins = fbm(uv * 6.0 + vec2(uTime * 0.09, -uTime * 0.07));
-        veins = pow(clamp(veins, 0.0, 1.0), 2.6);
+        float veinsRaw = clamp(fbm(uv * 6.0 + vec2(uTime * 0.09, -uTime * 0.07)), 0.0, 1.0);
+        float veins = pow(veinsRaw, 2.6);
 
-        float hue = fract(uTime * 0.025 + veins * 0.55 + uHighs * 0.35);
-        vec3 pal = 0.5 + 0.5 * cos(6.283185 * (hue + vec3(0.0, 0.33, 0.67)));
+        // --- palette locked to the WCBN-FM wordmark arc: cyan #00ffff (180deg)
+        // to magenta #ff00ff (300deg). The hue sweeps along the same 45deg
+        // diagonal as the wordmark's linear-gradient so the blob reads as that
+        // spectrum rather than a single flat hue. uColorPhase then rotates the
+        // whole arc, one full turn per 3 days, in lockstep with the title.
+        float diag = clamp((uv.x + uv.y) * 0.5, 0.0, 1.0);
+        float hueMix = clamp(diag * 0.80 + veinsRaw * 0.45 - 0.12 + sin(uTime * 0.15) * 0.08, 0.0, 1.0);
+        float hueDeg = 180.0 + hueMix * 120.0 + uColorPhase * 360.0;
+        vec3 pal = hsv2rgb(vec3(fract(hueDeg / 360.0), 1.0, 1.0));
 
         vec3 col = prev + pal * veins * (0.55 + uBass * 1.15);
         gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
@@ -420,12 +438,40 @@ function createMilkMaterial() {
   });
 }
 
+// Shared colour phase, 0..1 over COLOR_CYCLE_SECONDS. Both the plasma shader and
+// the WCBN-FM wordmark read this, so they drift through the spectrum in lockstep.
+function getColorPhase(): number {
+  return ((performance.now() / 1000) % COLOR_CYCLE_SECONDS) / COLOR_CYCLE_SECONDS;
+}
+
+// Keeps the wordmark on the same hue arc as the plasma (cyan 180deg -> magenta
+// 300deg) and rotates the pair once per 3 days. Throttled to 1.5s: the per-frame
+// delta is ~0.002deg, and repainting a gradient every frame is pure waste.
+let lastTitleSpectrumUpdate = 0;
+function updateTitleSpectrum(phase: number) {
+  const now = performance.now();
+  if (now - lastTitleSpectrumUpdate < 1500) return;
+  lastTitleSpectrumUpdate = now;
+
+  const logos = document.querySelectorAll<HTMLElement>('.logo-text');
+  if (!logos.length) return;
+
+  const h1 = (180 + phase * 360) % 360;
+  const h2 = (300 + phase * 360) % 360;
+  logos.forEach((el) => {
+    el.style.backgroundImage = `linear-gradient(45deg, hsl(${h1}, 100%, 50%), hsl(${h2}, 100%, 50%))`;
+    el.style.setProperty('-webkit-background-clip', 'text');
+    el.style.setProperty('background-clip', 'text');
+  });
+}
+
 // Advances the feedback buffer one step and hands the result to the sphere.
-function renderPlasmaPass(bassNorm: number, midsNorm: number, highsNorm: number, t: number) {
+function renderPlasmaPass(bassNorm: number, midsNorm: number, highsNorm: number, t: number, colorPhase: number) {
   plasmaUniforms.uTime.value = t;
   plasmaUniforms.uBass.value = bassNorm;
   plasmaUniforms.uMids.value = midsNorm;
   plasmaUniforms.uHighs.value = highsNorm;
+  plasmaUniforms.uColorPhase.value = colorPhase;
   plasmaUniforms.uPrev.value = plasmaTargetA.texture;
 
   renderer.setRenderTarget(plasmaTargetB);
@@ -447,9 +493,6 @@ function renderPlasmaPass(bassNorm: number, midsNorm: number, highsNorm: number,
 function setVisualizerStyle(style: number) {
   visualizerStyle = style;
 
-  const styleBtn = document.getElementById('style-btn');
-  if (styleBtn) styleBtn.textContent = VISUALIZER_STYLE_NAMES[style] || 'STYLE';
-
   if (!mainSphere) return;
 
   if (style === 3) {
@@ -466,7 +509,7 @@ function setVisualizerStyle(style: number) {
 
     // Seed the feedback buffer so it doesn't fade in from black
     for (let i = 0; i < 8; i++) {
-      renderPlasmaPass(0.25, 0.25, 0.25, i * 0.6);
+      renderPlasmaPass(0.25, 0.25, 0.25, i * 0.6, getColorPhase());
     }
   } else {
     if (standardMaterial) {
@@ -1009,9 +1052,11 @@ function animate() {
     innerCore.rotation.z += 0.0002;
   }
 
-  // MilkDrop-style plasma feedback pass (visualizer style 3)
-  if (visualizerStyle === 3 && plasmaScene) {
-    renderPlasmaPass(bass / 255, mids / 255, highs / 255, slowTime);
+  // MilkDrop plasma feedback pass + shared 3-day spectrum rotation
+  const colorPhase = getColorPhase();
+  updateTitleSpectrum(colorPhase);
+  if (plasmaScene) {
+    renderPlasmaPass(bass / 255, mids / 255, highs / 255, slowTime, colorPhase);
   }
 
   // Animate Space Particles
@@ -1054,15 +1099,6 @@ function animate() {
 
 // UI Controls Hookup
 function setupUI() {
-  // Visualizer style cycle
-  const styleBtn = document.getElementById('style-btn');
-  if (styleBtn) {
-    styleBtn.textContent = VISUALIZER_STYLE_NAMES[visualizerStyle] || 'STYLE';
-    styleBtn.addEventListener('click', () => {
-      setVisualizerStyle((visualizerStyle + 1) % VISUALIZER_STYLE_NAMES.length);
-    });
-  }
-
   // Start / Big button click
   bigPlayBtn.addEventListener('click', () => {
     togglePlayback();
