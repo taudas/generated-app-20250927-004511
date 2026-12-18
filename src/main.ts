@@ -79,8 +79,11 @@ let currentArtTexture: THREE.Texture | null = null;
 let fallbackArtTexture: THREE.DataTexture;
 const PLASMA_SIZE = 384;
 
-// One full revolution of the shared colour spectrum every 3 days.
-const COLOR_CYCLE_SECONDS = 3 * 24 * 60 * 60; // 259200
+// The shared colour spectrum advances one full revolution every 7 CALENDAR days.
+// Driven by the actual date, not by elapsed session time, so reloading the page
+// doesn't reset it and every day looks one seventh different from the last.
+const COLOR_CYCLE_DAYS = 7;
+const MS_PER_DAY = 86400000;
 
 const sphereDetail = 4;
 let originalVertices: Float32Array;
@@ -349,18 +352,13 @@ function createPlasmaPipeline() {
         float veinsRaw = clamp(fbm(uv * 6.0 + vec2(uTime * 0.09, -uTime * 0.07)), 0.0, 1.0);
         float veins = pow(veinsRaw, 2.6);
 
-        // --- palette locked to the WCBN-FM wordmark arc: cyan #00ffff (180deg)
-        // to magenta #ff00ff (300deg). The hue sweeps along the same 45deg
-        // diagonal as the wordmark's linear-gradient so the blob reads as that
-        // spectrum rather than a single flat hue. uColorPhase then rotates the
-        // whole arc, one full turn per 3 days, in lockstep with the title.
-        float diag = clamp((uv.x + uv.y) * 0.5, 0.0, 1.0);
-        float hueMix = clamp(diag * 0.80 + veinsRaw * 0.45 - 0.12 + sin(uTime * 0.15) * 0.08, 0.0, 1.0);
-        float hueDeg = 180.0 + hueMix * 120.0 + uColorPhase * 360.0;
-        vec3 pal = hsv2rgb(vec3(fract(hueDeg / 360.0), 1.0, 1.0));
-
-        vec3 col = prev + pal * veins * (0.55 + uBass * 1.15);
-        gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+        // The feedback buffer carries STRUCTURE ONLY (luminance). Colour is
+        // applied later in the sphere shader from the surface normal, because
+        // the warp pass averages neighbouring pixels every frame and would
+        // homogenise any hue gradient painted in here into a single flat hue.
+        float inject = veins * (0.55 + uBass * 1.15);
+        float energy = clamp(prev.r + inject, 0.0, 1.0);
+        gl_FragColor = vec4(vec3(energy), 1.0);
       }
     `,
   });
@@ -381,6 +379,7 @@ function createMilkMaterial() {
       uBass: { value: 0 },
       uMids: { value: 0 },
       uHighs: { value: 0 },
+      uColorPhase: { value: 0 },
     },
     vertexShader: `
       uniform float uTime;
@@ -412,9 +411,16 @@ function createMilkMaterial() {
       uniform sampler2D uPlasma;
       uniform sampler2D uArt;
       uniform float uBass;
+      uniform float uColorPhase;
       varying vec3 vN;
       varying vec2 vUv;
       varying vec3 vView;
+
+      vec3 hsv2rgb(vec3 c) {
+        vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+        vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+        return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+      }
 
       void main() {
         vec3 n = normalize(vN);
@@ -422,15 +428,24 @@ function createMilkMaterial() {
         // Matcap-style spherical projection: no pole pinching, and the pattern
         // stays locked to the object so it appears painted on the surface.
         vec2 muv = n.xy * 0.5 + 0.5;
-        vec3 plasma = texture2D(uPlasma, muv).rgb;
+        float energy = texture2D(uPlasma, muv).r;
+
+        // Colour is computed HERE from the surface normal rather than read out
+        // of the feedback buffer, so the blob always spans the wordmark's full
+        // cyan (180deg) -> magenta (300deg) arc along the same 45deg diagonal as
+        // the title's linear-gradient. uColorPhase rotates that arc by the
+        // calendar, one full turn every 7 days.
+        float d = clamp((n.x + n.y) * 0.3535534 + 0.5, 0.0, 1.0);
+        float hueDeg = 180.0 + d * 120.0 + uColorPhase * 360.0;
+        vec3 pal = hsv2rgb(vec3(fract(hueDeg / 360.0), 1.0, 1.0));
 
         float fres = pow(1.0 - abs(dot(normalize(vView), n)), 2.2);
-
         vec3 art = texture2D(uArt, vUv).rgb;
 
-        vec3 col = mix(art * 0.30, plasma, 0.88);
-        col += plasma * fres * 1.35;
-        col += plasma * uBass * 0.30;
+        vec3 body = pal * (0.30 + energy * 1.55);
+        vec3 col = mix(art * 0.28, body, 0.88);
+        col += pal * fres * 0.85;
+        col += pal * uBass * 0.30;
 
         gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
       }
@@ -438,19 +453,33 @@ function createMilkMaterial() {
   });
 }
 
-// Shared colour phase, 0..1 over COLOR_CYCLE_SECONDS. Both the plasma shader and
-// the WCBN-FM wordmark read this, so they drift through the spectrum in lockstep.
+// Shared colour phase, 0..1 across the 7-day cycle. Derived from the local
+// calendar date so that:
+//   - consecutive calendar days differ by exactly 1/7 of a turn
+//   - the value is stable across reloads and across all visitors
+//   - the per-day step lands exactly on local midnight
+// Both the plasma shader and the WCBN-FM wordmark read this, so they stay in
+// lockstep. Within a day the phase drifts continuously (1/7 per 24h) rather than
+// snapping, so there is no visible jump at midnight.
 function getColorPhase(): number {
-  return ((performance.now() / 1000) % COLOR_CYCLE_SECONDS) / COLOR_CYCLE_SECONDS;
+  const now = new Date();
+  // Subtract the TZ offset so "a day" means a local calendar day.
+  const localMs = now.getTime() - now.getTimezoneOffset() * 60000;
+  const fractionalDays = localMs / MS_PER_DAY;
+  const wrapped = ((fractionalDays % COLOR_CYCLE_DAYS) + COLOR_CYCLE_DAYS) % COLOR_CYCLE_DAYS;
+  return wrapped / COLOR_CYCLE_DAYS;
 }
 
 // Keeps the wordmark on the same hue arc as the plasma (cyan 180deg -> magenta
-// 300deg) and rotates the pair once per 3 days. Throttled to 1.5s: the per-frame
-// delta is ~0.002deg, and repainting a gradient every frame is pure waste.
-let lastTitleSpectrumUpdate = 0;
+// 300deg) and rotates the pair with the calendar. Throttled to 30s: the phase
+// moves ~0.018deg in that window, so anything faster is invisible and just
+// repaints the gradient for nothing.
+// -Infinity so the very first frame applies the colour instead of waiting out
+// the throttle (performance.now() starts near 0, so a 0 seed would block it).
+let lastTitleSpectrumUpdate = -Infinity;
 function updateTitleSpectrum(phase: number) {
   const now = performance.now();
-  if (now - lastTitleSpectrumUpdate < 1500) return;
+  if (now - lastTitleSpectrumUpdate < 30000) return;
   lastTitleSpectrumUpdate = now;
 
   const logos = document.querySelectorAll<HTMLElement>('.logo-text');
@@ -488,6 +517,7 @@ function renderPlasmaPass(bassNorm: number, midsNorm: number, highsNorm: number,
   milkMaterial.uniforms.uBass.value = bassNorm;
   milkMaterial.uniforms.uMids.value = midsNorm;
   milkMaterial.uniforms.uHighs.value = highsNorm;
+  milkMaterial.uniforms.uColorPhase.value = colorPhase;
 }
 
 function setVisualizerStyle(style: number) {
